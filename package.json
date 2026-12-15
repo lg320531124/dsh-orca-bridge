@@ -1,0 +1,70 @@
+{
+  "name": "dsh-orca-bridge",
+  "version": "0.2.0",
+  "description": "Loopback ACP bridge for a running DeepSeek Harness kernel, with an adapter that lets Orca share that kernel's models, tools, memory and sessions under one fixed workspace.",
+  "license": "MIT",
+  "author": "lg320531124",
+  "contributors": [
+    "dsh-acp-door contributors (upstream)"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/companion/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "orca",
+    "docs",
+    "cordis.patch.yml",
+    "README.md",
+    "CHANGELOG.md",
+    "NOTICE",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek",
+    "deepseek harness",
+    "acp",
+    "agent client protocol",
+    "orca",
+    "loopback"
+  ],
+  "homepage": "https://github.com/lg320531124/dsh-orca-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/lg320531124/dsh-orca-bridge/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lg320531124/dsh-orca-bridge.git"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^1.9.0",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-acp": "^0.3.0-rc.2"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-layout"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

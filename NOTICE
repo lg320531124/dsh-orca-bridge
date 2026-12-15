@@ -1,0 +1,16 @@
+dsh-orca-bridge is a maintained fork of dsh-acp-door 0.7.2 (MIT),
+copyright its contributors. Upstream: https://github.com/elk-9527/dsh-vscode
+(packages/dsh-door).
+
+Copyright (c) 2026 lg320531124 and dsh-orca-bridge contributors for the
+modifications below.
+
+Changes from dsh-acp-door 0.7.2:
+- package, bundle, companion and loopback state directory renamed to dsh-orca-bridge;
+- DSH 0.3.0-rc.2 support: the exact-equality version gate was replaced by a set of
+  verified ACP runtime versions, and the peer requirement was widened accordingly;
+- an Orca launch adapter (orca/dsh, orca/dsh-acp-shim) that bridges Orca's ACP stdio
+  into a running kernel, creates new chats in one configurable workspace directory,
+  injects the bot's AGENTS.md/SOUL.md/MEMORY.md when the cwd is not the bot home,
+  and keeps Orca's background listing/tool-free probes out of the shared kernel;
+- manifest, documentation and tests for independent maintenance.

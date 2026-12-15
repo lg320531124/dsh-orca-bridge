@@ -1,0 +1,39 @@
+#!/bin/bash
+# Orca DSH bridge adapter (wrapper).
+#
+# Orca launches its DSH agent as `dsh --profile acp` over stdio. Put this file
+# (and dsh-acp-shim) in a directory that comes before the real dsh on Orca's
+# PATH, e.g. ~/.local/bin. For a real bot chat (cwd under ~/.orca/bots/<name>)
+# when the bridge port is open, it execs dsh-acp-shim, which pipes stdio to the
+# running DSH kernel. Everything else goes to the real CLI unchanged, so Orca's
+# background listing/tool-free probes stay in the isolated `--profile acp` root.
+#
+# Configuration (environment, or ~/.config/orca-dsh-bridge.env):
+#   ORCA_DSH_REAL_BIN     absolute path to the real `dsh` executable (required)
+#   ORCA_DSH_WORKSPACE    fixed cwd for new Orca chats (default: $HOME/.orca)
+#   DSH_ACP_DOOR_PORT     bridge port (default: 47821)
+#   ORCA_DSH_BOTS_DIR     bot homes root (default: $HOME/.orca/bots)
+set -u
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ORCA_DSH_ENV_FILE="$HOME/.config/orca-dsh-bridge.env"
+[ -r "$ORCA_DSH_ENV_FILE" ] && . "$ORCA_DSH_ENV_FILE"
+REAL_DSH="${ORCA_DSH_REAL_BIN:-}"
+SHIM="${ORCA_DSH_SHIM:-$SELF_DIR/dsh-acp-shim}"
+ORCA_BOTS="${ORCA_DSH_BOTS_DIR:-$HOME/.orca/bots}"
+ORCA_DSH_WORKSPACE="${ORCA_DSH_WORKSPACE:-$HOME/.orca}"
+export ORCA_DSH_WORKSPACE
+PORT="${DSH_ACP_DOOR_PORT:-47821}"
+case "$PWD" in
+  "$ORCA_BOTS"/*)
+    if [ "${1:-}" = "--profile" ] && [ "${2:-}" = "acp" ] && [ -n "$REAL_DSH" ] && [ -x "$REAL_DSH" ] && /usr/bin/nc -z 127.0.0.1 "$PORT" 2>/dev/null; then
+      ORCA_DSH_BOT_HOME="$PWD"
+      export ORCA_DSH_BOT_HOME
+      exec "$SHIM" "$@"
+    fi
+    ;;
+esac
+if [ -z "$REAL_DSH" ] || [ ! -x "$REAL_DSH" ]; then
+  echo "orca-dsh-bridge: ORCA_DSH_REAL_BIN must point to the real dsh executable (set it in ~/.config/orca-dsh-bridge.env)" >&2
+  exit 127
+fi
+exec "$REAL_DSH" "$@"

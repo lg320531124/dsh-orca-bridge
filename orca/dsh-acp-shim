@@ -1,0 +1,213 @@
+#!/usr/bin/env node
+// Bridge Orca's stdio ACP session to the DSH ACP door served by this machine's
+// own kernel.
+//
+// Two behaviours beyond a raw TCP pipe:
+//  1. Every new Orca chat is created with cwd = $ORCA_DSH_WORKSPACE (default
+//     ~/.orca), so DSH groups all Orca sessions under one workspace instead of
+//     one workspace per bot directory.
+//  2. Because that cwd is no longer the bot's home, the bot's own AGENTS.md /
+//     SOUL.md / MEMORY.md are injected once as context for the first prompt,
+//     together with an explicit statement of the real bot home path.
+//
+// Existing sessions keep their recorded cwd: session/resume is only rewritten
+// when the persisted session header already uses the fixed workspace.
+const net = require('node:net')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const zlib = require('node:zlib')
+
+const port = Number(process.env.DSH_ACP_DOOR_PORT || 47821)
+const workspace = path.resolve(process.env.ORCA_DSH_WORKSPACE || path.join(os.homedir(), '.orca'))
+const botHome = path.resolve(process.env.ORCA_DSH_BOT_HOME || process.cwd())
+const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const debug = process.env.ORCA_DSH_SHIM_DEBUG === '1'
+const MAX_FILE_CHARS = 12000
+const log = (...parts) => {
+  if (debug) process.stderr.write('[orca-shim] ' + parts.join(' ') + '\n')
+}
+
+try {
+  fs.mkdirSync(workspace, { recursive: true })
+} catch (error) {
+  log('cannot create workspace', workspace, error.message)
+}
+
+/** Read one bot file, bounded, and keep identity wording aligned with the real home. */
+function readBotFile(name) {
+  let text
+  try {
+    text = fs.readFileSync(path.join(botHome, name), 'utf8')
+  } catch {
+    return ''
+  }
+  if (text.length > MAX_FILE_CHARS) text = text.slice(0, MAX_FILE_CHARS) + '\n…[truncated]'
+  return text
+    .replace(/This folder is your home\.?/gi, `Your bot home is ${botHome}.`)
+    .replace(/Your home is the current folder\.?/gi, `Your bot home is ${botHome}.`)
+}
+
+const reminder = (() => {
+  const files = [
+    ['AGENTS.md', readBotFile('AGENTS.md')],
+    ['SOUL.md', readBotFile('SOUL.md')],
+    ['MEMORY.md', readBotFile('MEMORY.md')],
+  ].filter(([, text]) => text.trim())
+  const lines = [
+    '<system-reminder>',
+    `[orca-bridge] Your bot home is: ${botHome}`,
+    `[orca-bridge] The shell working directory of this session is the shared Orca workspace: ${workspace}`,
+    '[orca-bridge] That directory is NOT your bot home. Paths written relative to your bot home (SOUL.md, MEMORY.md, memory/, skills/) must be reached through the absolute bot home above, or after `cd` there.',
+    '[orca-bridge] The bot files below are provided because DSH would otherwise read workspace instructions from the shared workspace instead of your bot home.',
+  ]
+  for (const [name, text] of files) lines.push('', `--- ${name} (/…/${path.basename(botHome)}/${name}) ---`, text)
+  lines.push('</system-reminder>')
+  return lines.join('\n')
+})()
+
+/** Return the persisted session header cwd, or undefined when it cannot be read. */
+function sessionHeaderCwd(sessionId) {
+  const root = path.join(dshHome, 'sessions')
+  let dirs
+  try {
+    dirs = fs.readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory())
+  } catch {
+    return undefined
+  }
+  for (const dir of dirs) {
+    const file = path.join(root, dir.name, sessionId, 'session.v4.jsonl.zstd')
+    if (!fs.existsSync(file)) continue
+    try {
+      const first = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8').split('\n', 1)[0]
+      const header = JSON.parse(first)
+      return typeof header.cwd === 'string' ? header.cwd : undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function sameDirectory(left, right) {
+  try {
+    return fs.realpathSync(left) === fs.realpathSync(right)
+  } catch {
+    return path.resolve(left) === path.resolve(right)
+  }
+}
+
+const socket = net.connect(port, '127.0.0.1')
+const fixedSessions = new Set()
+const injectedSessions = new Set()
+const pendingNewRequests = new Map()
+const LF = Buffer.from('\n')
+const forward = (line) => (line.length === 0 ? Buffer.alloc(0) : Buffer.concat([line, LF]))
+
+/** Rewrite one inbound JSON-RPC line from Orca when it needs it. */
+function processInboundLine(line) {
+  if (line.length === 0) return Buffer.alloc(0)
+  let frame
+  try {
+    frame = JSON.parse(line.toString('utf8'))
+  } catch {
+    return forward(line)
+  }
+  if (!frame || typeof frame !== 'object' || typeof frame.method !== 'string') return forward(line)
+  const params = frame.params
+  if (!params || typeof params !== 'object') return forward(line)
+
+  if (frame.method === 'session/new') {
+    params.cwd = workspace
+    if (frame.id !== undefined) pendingNewRequests.set(String(frame.id), workspace)
+    log('session/new cwd ->', workspace)
+    return Buffer.from(JSON.stringify(frame) + '\n')
+  }
+
+  if (frame.method === 'session/resume' && typeof params.sessionId === 'string') {
+    const headerCwd = sessionHeaderCwd(params.sessionId)
+    if (headerCwd !== undefined && sameDirectory(headerCwd, workspace)) {
+      params.cwd = workspace
+      fixedSessions.add(params.sessionId)
+      injectedSessions.add(params.sessionId)
+      log('session/resume rewritten for fixed workspace', params.sessionId)
+      return Buffer.from(JSON.stringify(frame) + '\n')
+    }
+    log('session/resume keeps recorded cwd', params.sessionId, headerCwd)
+    return forward(line)
+  }
+
+  if (frame.method === 'session/prompt' && typeof params.sessionId === 'string') {
+    if (fixedSessions.has(params.sessionId) && !injectedSessions.has(params.sessionId) && Array.isArray(params.prompt)) {
+      params.prompt.unshift({ type: 'text', text: reminder })
+      injectedSessions.add(params.sessionId)
+      log('injected bot home context into first prompt', params.sessionId)
+      return Buffer.from(JSON.stringify(frame) + '\n')
+    }
+  }
+
+  return forward(line)
+}
+
+let inbound = Buffer.alloc(0)
+process.stdin.on('data', (chunk) => {
+  inbound = Buffer.concat([inbound, chunk])
+  let index
+  while ((index = inbound.indexOf(0x0a)) >= 0) {
+    let line = inbound.subarray(0, index)
+    inbound = inbound.subarray(index + 1)
+    if (line.length > 0 && line[line.length - 1] === 0x0d) line = line.subarray(0, -1)
+    socket.write(processInboundLine(line))
+  }
+  if (inbound.length > 8 * 1024 * 1024) {
+    log('dropping oversized inbound buffer')
+    inbound = Buffer.alloc(0)
+  }
+})
+process.stdin.on('end', () => {
+  if (inbound.length > 0) socket.write(processInboundLine(inbound))
+  inbound = Buffer.alloc(0)
+  socket.end()
+})
+
+/** Pass kernel bytes through untouched, but parse responses to learn session ids. */
+let outbound = Buffer.alloc(0)
+socket.on('data', (chunk) => {
+  const writable = process.stdout.write(chunk)
+  if (!writable) {
+    socket.pause()
+    process.stdout.once('drain', () => socket.resume())
+  }
+  outbound = Buffer.concat([outbound, chunk])
+  let index
+  while ((index = outbound.indexOf(0x0a)) >= 0) {
+    const line = outbound.subarray(0, index)
+    outbound = outbound.subarray(index + 1)
+    let frame
+    try {
+      frame = JSON.parse(line.toString('utf8'))
+    } catch {
+      continue
+    }
+    if (!frame || frame.id === undefined || !pendingNewRequests.has(String(frame.id))) continue
+    const sessionId = frame.result && typeof frame.result.sessionId === 'string' ? frame.result.sessionId : undefined
+    if (sessionId !== undefined) {
+      fixedSessions.add(sessionId)
+      log('new session uses fixed workspace', sessionId)
+    }
+    pendingNewRequests.delete(String(frame.id))
+  }
+  if (outbound.length > 8 * 1024 * 1024) {
+    log('dropping oversized outbound buffer')
+    outbound = Buffer.alloc(0)
+  }
+})
+
+socket.on('connect', () => {
+  log('connected', { workspace, botHome })
+})
+socket.on('error', (error) => {
+  process.stderr.write('dsh-acp-shim: ' + error.message + '\n')
+  process.exit(1)
+})
+socket.on('close', () => process.exit(0))
